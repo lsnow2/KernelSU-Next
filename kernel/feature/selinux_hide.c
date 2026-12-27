@@ -1062,28 +1062,113 @@ out:
 static int security_context_to_sid_live(const char *scontext, u32 scontext_len, u32 *sid)
 {
     struct selinux_policy *policy;
+    struct policydb *pol = &backup_sepolicy->policydb;
     struct context context;
-    char *scontext2;
+    struct user_datum *usrdatum;
+    struct role_datum *role;
+    struct type_datum *typdatum;
+    char stack_buf[256];
+    char *scontext2, *scontextp, *p, oldc;
+    size_t mls_offset;
+    bool on_heap = false;
     u32 backup_sid;
-    int rc;
+    int rc, type_is_original;
 
     /* An empty security context is never valid. */
     if (!scontext_len)
         return -EINVAL;
 
-    /* Copy the string to allow changes and ensure a NUL terminator */
-    scontext2 = kmemdup_nul(scontext, scontext_len, GFP_KERNEL);
-    if (!scontext2)
-        return -ENOMEM;
+    
+    if (likely(scontext_len < sizeof(stack_buf))) {
+        scontext2 = stack_buf;
+        memcpy(scontext2, scontext, scontext_len);
+        scontext2[scontext_len] = '\0';
+    } else {
+        scontext2 = kmemdup_nul(scontext, scontext_len, GFP_KERNEL);
+        if (!scontext2)
+            return -ENOMEM;
+        on_heap = true;
+    }
 
     *sid = SECSID_NULL;
+
+
+    scontextp = scontext2;
+
+    /* Extract the user. */
+    p = scontextp;
+    while (*p && *p != ':')
+        p++;
+    if (*p == 0) {
+        rc = -EINVAL;
+        goto out_free;
+    }
+    *p++ = 0;
+
+    usrdatum = symtab_search(&pol->p_users, scontextp);
+    if (!usrdatum) {
+        rc = -EINVAL;
+        goto out_free;
+    }
+
+    /* Extract role. */
+    scontextp = p;
+    while (*p && *p != ':')
+        p++;
+    if (*p == 0) {
+        rc = -EINVAL;
+        goto out_free;
+    }
+    *p++ = 0;
+
+    role = symtab_search(&pol->p_roles, scontextp);
+    if (!role) {
+        rc = -EINVAL;
+        goto out_free;
+    }
+
+    /* Extract type. */
+    scontextp = p;
+    while (*p && *p != ':')
+        p++;
+    oldc = *p;
+    *p++ = 0;
+
+    // ksu types fail like unknown types
+    typdatum = symtab_search(&pol->p_types, scontextp);
+    if (!typdatum || typdatum->attribute) {
+        rc = -EINVAL;
+        goto out_free;
+    }
+
+
+    mls_offset = p - scontext2;
 retry:
     rcu_read_lock();
     policy = rcu_dereference(selinux_state.policy);
-    rc = backup_string_to_context_struct(&backup_sepolicy->policydb, &policy->policydb, backup_sepolicy->sidtab,
-                                         scontext2, &context, policy->latest_granting, SECSID_NULL);
-    if (rc)
+    type_is_original = ksu_type_is_original(&policy->policydb, policy->latest_granting, typdatum->value);
+    if (type_is_original <= 0) {
+        rc = -EAGAIN;
         goto out_unlock;
+    }
+
+    context_init(&context);
+    context.user = usrdatum->value;
+    context.role = role->value;
+    context.type = typdatum->value;
+
+    rc = mls_context_to_sid(pol, oldc, p, &context, backup_sepolicy->sidtab, SECSID_NULL);
+    if (rc) {
+        context_destroy(&context);
+        goto out_unlock;
+    }
+
+    /* user, role and original type values are the same in both policies */
+    if (!policydb_context_isvalid(pol, &context) || !policydb_context_isvalid(&policy->policydb, &context)) {
+        context_destroy(&context);
+        rc = -EINVAL;
+        goto out_unlock;
+    }
 
     // update backup sidtab first
     rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &context, &backup_sid);
@@ -1091,17 +1176,22 @@ retry:
         rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
     context_destroy(&context);
     if (rc == -ESTALE) {
-        // retry after live policy reload
+        // retry after live policy reload; only restore MLS suffix if present
         rcu_read_unlock();
-        memcpy(scontext2, scontext, scontext_len);
-        scontext2[scontext_len] = '\0';
+        if (oldc) {
+            memcpy(p, scontext + mls_offset, scontext_len - mls_offset);
+            p[scontext_len - mls_offset] = '\0';
+        }
         goto retry;
     }
 out_unlock:
     rcu_read_unlock();
-    kfree(scontext2);
+out_free:
+    if (unlikely(on_heap))
+        kfree(scontext2);
     return rc;
 }
+
 
 /*
  * Write the security context string representation of
